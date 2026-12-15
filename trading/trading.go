@@ -69,6 +69,9 @@ func (c *Client) GetCandleHistory(ctx context.Context, accountID string, params 
 	if params.To != nil && params.Count != nil {
 		return nil, errors.New("trading: To and Count are mutually exclusive")
 	}
+	if params.Count != nil && *params.Count == 0 {
+		return nil, errors.New("trading: Count must be non-zero")
+	}
 	q := url.Values{}
 	q.Set("instrument", params.Instrument)
 	q.Set("timeframe", params.Timeframe)
@@ -102,8 +105,8 @@ func formatTime(t time.Time) string {
 
 // NewPendingOrderRequest is the union of the limit, stop and SLTP pending
 // order requests. Fields irrelevant to the chosen Type are omitted. Prefer
-// the typed PlaceLimitOrder/PlaceStopOrder/PlaceSltpOrder constructors's
-// request structs when the type is known statically.
+// the typed PlaceLimitOrder/PlaceStopOrder/PlaceSltpOrder constructors
+// and their typed request structs when the type is known statically.
 type NewPendingOrderRequest struct {
 	Instrument      *InstrumentName         `json:"instrument,omitempty"`
 	Side            *string                 `json:"side,omitempty"`
@@ -183,12 +186,13 @@ func (o OptionalPrice) MarshalJSON() ([]byte, error) {
 }
 
 // ModifyOrderRequest modifies an active pending or SLTP order. At least one
-// of Price, StopLossPrice, TakeProfitPrice must be set.
+// of Price, StopLossPrice, TakeProfitPrice must be set. Comment is a pointer
+// so that an empty comment can be sent explicitly to clear it.
 type ModifyOrderRequest struct {
 	Price           *InstrumentPriceString `json:"price,omitempty"`
 	StopLossPrice   *OptionalPrice         `json:"stop_loss_price,omitempty"`
 	TakeProfitPrice *OptionalPrice         `json:"take_profit_price,omitempty"`
-	Comment         string                 `json:"comment,omitempty"`
+	Comment         *string                `json:"comment,omitempty"`
 }
 
 // ModifyOrder modifies an active pending or SLTP order.

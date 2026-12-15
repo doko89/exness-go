@@ -175,6 +175,18 @@ for {
 }
 ```
 
+Catatan perilaku:
+
+- `Read` hanya boleh dipanggil dari satu goroutine; `Send`/`Close` aman
+  dipanggil bersamaan. `Read` juga yang membalas ping, jadi tetap jalankan.
+- Pembatalan atau deadline `ctx` menghentikan `Read`/`Send`/dial. Setelah
+  `Read` mengembalikan error (termasuk `io.EOF` saat server menutup koneksi),
+  koneksi tidak bisa dipakai lagi: `Close`, lalu dial ulang.
+- Satu pesan masuk dibatasi `trading.DefaultMaxMessageSize` (16 MiB); ubah
+  dengan `ws.SetMaxMessageSize(n)` sebelum `Read` pertama. Pesan yang lebih
+  besar menghasilkan `trading.ErrMessageTooLarge`.
+- Path prefix pada base URL ikut dipakai (dan ditandatangani), sama seperti REST.
+
 Opsional lain: `SubscribeAccountState`, `SubscribeInstruments`,
 `SubscribeHMR`, `SubscribeTicks` (param `sendLast`), `UnsubscribeInstruments`,
 `UnsubscribeHMR`.

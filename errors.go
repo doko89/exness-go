@@ -28,7 +28,7 @@ type APIError struct {
 	Message      string          // human readable (string-code envelope)
 	Description  string          // human readable hint (numeric envelope)
 	Details      json.RawMessage // optional validation details
-	RetryAfter   string          // raw Retry-After header value, "" when absent
+	RetryAfter   string          // Retry-After header, else the body's retry_after field; "" when absent
 	Body         []byte          // raw response body, kept for debugging
 }
 
@@ -77,26 +77,29 @@ func (e *APIError) Retryable() bool {
 	return e.StatusCode >= 500
 }
 
-// RetryAfterDelay parses the Retry-After value (delta-seconds or HTTP date).
-// It returns 0 when the header is absent or unparseable.
+// RetryAfterDelay parses RetryAfter: delta-seconds or an HTTP date (the
+// Retry-After header), or an RFC 3339 timestamp (the retry_after body field).
+// It returns 0 when the value is absent, unparseable or already past.
 func (e *APIError) RetryAfterDelay() time.Duration {
-	if e.RetryAfter == "" {
+	v := strings.TrimSpace(e.RetryAfter)
+	if v == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(strings.TrimSpace(e.RetryAfter)); err == nil {
+	if secs, err := strconv.Atoi(v); err == nil {
 		if secs < 0 {
 			return 0
 		}
 		return time.Duration(secs) * time.Second
 	}
-	if t, err := http.ParseTime(e.RetryAfter); err == nil {
-		d := time.Until(t)
-		if d < 0 {
-			return 0
-		}
-		return d
+	var t time.Time
+	if parsed, err := time.Parse(time.RFC3339, v); err == nil {
+		t = parsed
+	} else if parsed, err := http.ParseTime(v); err == nil {
+		t = parsed
+	} else {
+		return 0
 	}
-	return 0
+	return max(time.Until(t), 0)
 }
 
 type numericErrorEnvelope struct {
@@ -108,9 +111,10 @@ type numericErrorEnvelope struct {
 }
 
 type stringErrorEnvelope struct {
-	Code    json.RawMessage `json:"code"`
-	Message string          `json:"message"`
-	Details json.RawMessage `json:"details"`
+	Code       json.RawMessage `json:"code"`
+	Message    string          `json:"message"`
+	Details    json.RawMessage `json:"details"`
+	RetryAfter string          `json:"retry_after"`
 }
 
 func parseAPIError(statusCode int, body []byte, retryAfter string) *APIError {
@@ -139,6 +143,9 @@ func parseAPIError(statusCode int, body []byte, retryAfter string) *APIError {
 		}
 		e.Message = str.Message
 		e.Details = str.Details
+		if e.RetryAfter == "" {
+			e.RetryAfter = str.RetryAfter
+		}
 		return e
 	}
 	return e

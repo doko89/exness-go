@@ -1,6 +1,7 @@
 package exness
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -119,7 +121,11 @@ func ed25519KeyFromBytes(raw []byte) (ed25519.PrivateKey, error) {
 	case ed25519.SeedSize:
 		return ed25519.NewKeyFromSeed(raw), nil
 	case ed25519.PrivateKeySize:
-		return ed25519.PrivateKey(raw), nil
+		key := ed25519.NewKeyFromSeed(raw[:ed25519.SeedSize])
+		if !bytes.Equal(key[ed25519.SeedSize:], raw[ed25519.SeedSize:]) {
+			return nil, errors.New("exness: Ed25519 key: public half does not match the seed")
+		}
+		return key, nil
 	default:
 		return nil, fmt.Errorf("exness: Ed25519 key must be %d-byte seed or %d-byte key, got %d bytes",
 			ed25519.SeedSize, ed25519.PrivateKeySize, len(raw))

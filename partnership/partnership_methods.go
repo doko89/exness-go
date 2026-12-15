@@ -4,9 +4,10 @@ package partnership
 
 import (
 	"context"
-	exness "github.com/doko89/exness-go"
 	"net/url"
 	"strconv"
+
+	exness "github.com/doko89/exness-go"
 )
 
 // GetExdPartnerWalletBalance calls GET /v1/partnership/exd/partner-wallet.

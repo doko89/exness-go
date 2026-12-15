@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	exness "github.com/doko89/exness-go"
 	"github.com/doko89/exness-go/trading"
@@ -124,6 +126,33 @@ func TestModifyOrderNullablePrice(t *testing.T) {
 	_ = json.Unmarshal(data2, &sent2)
 	if _, present := sent2["take_profit_price"]; present {
 		t.Errorf("unset take_profit_price must be omitted, body = %s", data2)
+	}
+}
+
+func TestModifyOrderCanClearComment(t *testing.T) {
+	empty := ""
+	data, _ := json.Marshal(trading.ModifyOrderRequest{TakeProfitPrice: trading.PriceValue("1.1"), Comment: &empty})
+	var sent map[string]any
+	_ = json.Unmarshal(data, &sent)
+	if v, present := sent["comment"]; !present || v != "" {
+		t.Errorf("explicit empty comment must be sent, body = %s", data)
+	}
+	data, _ = json.Marshal(trading.ModifyOrderRequest{TakeProfitPrice: trading.PriceValue("1.1")})
+	sent = nil
+	_ = json.Unmarshal(data, &sent)
+	if _, present := sent["comment"]; present {
+		t.Errorf("unset comment must be omitted, body = %s", data)
+	}
+}
+
+func TestCandleHistoryRejectsZeroCount(t *testing.T) {
+	c := testClient(t, "http://127.0.0.1:1")
+	zero := 0
+	_, err := c.GetCandleHistory(context.Background(), "1", trading.CandleHistoryParams{
+		Instrument: "EURUSD", Timeframe: "M1", From: time.Now(), Count: &zero,
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-zero") {
+		t.Fatalf("err = %v, want non-zero Count error", err)
 	}
 }
 

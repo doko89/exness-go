@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -28,11 +29,52 @@ import (
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+// DefaultMaxMessageSize caps one incoming message (all its fragments
+// together) unless changed with SetMaxMessageSize.
+const DefaultMaxMessageSize = 16 << 20
+
+const (
+	opContinuation = 0x0
+	opText         = 0x1
+	opBinary       = 0x2
+	opClose        = 0x8
+	opPing         = 0x9
+	opPong         = 0xA
+
+	maxControlPayload   = 125
+	controlWriteTimeout = 10 * time.Second
+	closeTimeout        = time.Second
+)
+
+// ErrMessageTooLarge is returned by Read when an incoming message exceeds the
+// size limit. The connection is unusable afterwards.
+var ErrMessageTooLarge = errors.New("trading: websocket message exceeds the size limit")
+
+// errClosing is returned by writes after a close frame has been sent.
+var errClosing = errors.New("trading: websocket connection is closing")
+
 // WSClient is one WebSocket connection to a server-events or ticks stream.
+//
+// Send and Close may be called concurrently with each other and with Read,
+// but Read itself must not be called from more than one goroutine at a time.
+// Read answers pings, so keep a goroutine reading while the stream is open.
+//
+// Once Read returns an error (including a cancelled ctx or io.EOF after a
+// close frame) the stream position is lost and every later Read returns the
+// same error: close the client, dial again, resubscribe and reconcile from a
+// fresh snapshot.
 type WSClient struct {
 	conn net.Conn
 	br   *bufio.Reader
-	mu   sync.Mutex // serializes writes
+
+	maxMessage int64
+	readErr    error // sticky; owned by the Read goroutine
+
+	wmu       sync.Mutex // serializes writes; guards closeSent
+	closeSent bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // DialEvents opens the server-events stream for an account
@@ -46,57 +88,90 @@ func (c *Client) DialTicks(ctx context.Context, accountID string) (*WSClient, er
 	return c.dial(ctx, "/v1/server-events/accounts/"+url.PathEscape(accountID)+"/ws/ticks")
 }
 
-func (c *Client) dial(ctx context.Context, path string) (*WSClient, error) {
-	base := c.Raw().BaseURL()
-	u, err := url.Parse(base)
+func (c *Client) dial(ctx context.Context, streamPath string) (*WSClient, error) {
+	u, err := url.Parse(c.Raw().BaseURL())
 	if err != nil {
 		return nil, fmt.Errorf("trading: parse base URL: %w", err)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		if scheme == "https" || scheme == "wss" {
-			host += ":443"
-		} else {
-			host += ":80"
-		}
+	var useTLS bool
+	var defaultPort string
+	switch strings.ToLower(u.Scheme) {
+	case "https", "wss":
+		useTLS, defaultPort = true, "443"
+	case "http", "ws":
+		defaultPort = "80"
+	default:
+		return nil, fmt.Errorf("trading: unsupported base URL scheme %q for websocket", u.Scheme)
 	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("trading: base URL %q has no host", c.Raw().BaseURL())
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultPort
+	}
+	addr := net.JoinHostPort(u.Hostname(), port)
+	// Keep any path prefix of the base URL, as the REST client does. The
+	// signed path is exactly the request target sent in the handshake.
+	path := strings.TrimRight(u.EscapedPath(), "/") + streamPath
+
+	netDialer := &net.Dialer{}
 	var conn net.Conn
-	dialer := net.Dialer{}
-	if dl, ok := ctx.Deadline(); ok {
-		dialer.Timeout = time.Until(dl)
-	}
-	if scheme == "https" || scheme == "wss" {
-		tlsCfg := &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
-		conn, err = tls.DialWithDialer(&dialer, "tcp", host, tlsCfg)
+	if useTLS {
+		tlsDialer := &tls.Dialer{
+			NetDialer: netDialer,
+			Config:    &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12},
+		}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", host)
+		conn, err = netDialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("trading: dial websocket: %w", err)
 	}
-	ws := &WSClient{conn: conn, br: bufio.NewReader(conn)}
-	if err := ws.handshake(ctx, c, path); err != nil {
+	ws := &WSClient{conn: conn, br: bufio.NewReader(conn), maxMessage: DefaultMaxMessageSize}
+	err = withContext(ctx, conn.SetDeadline, func() error { return ws.handshake(c, u.Host, path) })
+	if err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return ws, nil
 }
 
-func (ws *WSClient) handshake(ctx context.Context, c *Client, path string) error {
+// withContext runs fn, a blocking operation on the connection, so that ctx's
+// deadline and cancellation interrupt it through setDeadline.
+func withContext(ctx context.Context, setDeadline func(time.Time) error, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dl, _ := ctx.Deadline() // zero time when there is none
+	_ = setDeadline(dl)
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = setDeadline(time.Unix(1, 0)) // in the past: unblock pending I/O now
+		close(interrupted)
+	})
+	err := fn()
+	if !stop() {
+		<-interrupted
+	}
+	_ = setDeadline(time.Time{})
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("trading: websocket: %w", ctx.Err())
+	}
+	return err
+}
+
+func (ws *WSClient) handshake(c *Client, host, path string) error {
 	var keyBytes [16]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
 		return err
 	}
 	key := base64.StdEncoding.EncodeToString(keyBytes[:])
-	headers := c.Raw().SignedHeaders("GET", path, nil, "")
-	if dl, ok := ctx.Deadline(); ok {
-		ws.conn.SetDeadline(dl)
-		defer ws.conn.SetDeadline(time.Time{})
-	}
+	headers := c.Raw().SignedHeaders(http.MethodGet, path, nil, "")
 	var b strings.Builder
 	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\n", path)
-	fmt.Fprintf(&b, "Host: %s\r\n", ws.conn.RemoteAddr().String())
+	fmt.Fprintf(&b, "Host: %s\r\n", host)
 	for name, value := range headers {
 		fmt.Fprintf(&b, "%s: %s\r\n", name, value)
 	}
@@ -106,68 +181,135 @@ func (ws *WSClient) handshake(ctx context.Context, c *Client, path string) error
 	if _, err := io.WriteString(ws.conn, b.String()); err != nil {
 		return fmt.Errorf("trading: websocket handshake: %w", err)
 	}
-	statusLine, err := ws.br.ReadString('\n')
+
+	// A 101 response has no body, so ReadResponse leaves any frames that
+	// follow it buffered in ws.br.
+	resp, err := http.ReadResponse(ws.br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		return fmt.Errorf("trading: websocket handshake: %w", err)
 	}
-	if !strings.Contains(statusLine, "101") {
-		return fmt.Errorf("trading: websocket handshake rejected: %s", strings.TrimSpace(statusLine))
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		resp.Body.Close()
+		msg := fmt.Sprintf("trading: websocket handshake rejected: %s", resp.Status)
+		if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+			msg += ": " + trimmed
+		}
+		return errors.New(msg)
 	}
-	accept := ""
-	for {
-		line, err := ws.br.ReadString('\n')
-		if err != nil {
-			return fmt.Errorf("trading: websocket handshake: %w", err)
-		}
-		if line == "\r\n" {
-			break
-		}
-		if strings.HasPrefix(strings.ToLower(line), "sec-websocket-accept:") {
-			accept = strings.TrimSpace(line[len("sec-websocket-accept:"):])
-		}
+	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") || !headerHasToken(resp.Header, "Connection", "upgrade") {
+		return errors.New("trading: websocket handshake: missing Upgrade/Connection headers")
 	}
 	sum := sha1.Sum([]byte(key + wsGUID))
-	if accept != base64.StdEncoding.EncodeToString(sum[:]) {
+	if resp.Header.Get("Sec-WebSocket-Accept") != base64.StdEncoding.EncodeToString(sum[:]) {
 		return errors.New("trading: websocket handshake: bad Sec-WebSocket-Accept")
 	}
 	return nil
 }
 
-// Close closes the connection.
-func (ws *WSClient) Close() error { return ws.conn.Close() }
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for _, t := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
-// Send writes one JSON text message.
+// SetMaxMessageSize changes the incoming message size limit (default
+// DefaultMaxMessageSize; n <= 0 restores it). Call it before the first Read.
+func (ws *WSClient) SetMaxMessageSize(n int64) {
+	if n <= 0 {
+		n = DefaultMaxMessageSize
+	}
+	ws.maxMessage = n
+}
+
+// Close sends a normal-closure close frame (best effort, bounded by a short
+// timeout) and closes the connection. It is safe to call more than once.
+func (ws *WSClient) Close() error {
+	ws.closeOnce.Do(func() {
+		// Skip the close frame rather than wait behind a stuck writer;
+		// closing the connection unblocks that writer.
+		if ws.wmu.TryLock() {
+			ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+			_ = ws.writeFrameLocked(ctx, opClose, []byte{0x03, 0xE8}) // 1000
+			cancel()
+			ws.wmu.Unlock()
+		}
+		ws.closeErr = ws.conn.Close()
+	})
+	return ws.closeErr
+}
+
+// Send writes one JSON text message. ctx bounds the write.
 func (ws *WSClient) Send(ctx context.Context, payload any) error {
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	return ws.sendFrame(0x1, data)
+	return ws.writeFrame(ctx, opText, data)
 }
 
 // Read returns the next complete message payload. Ping frames are answered
-// with pong automatically. Server frames are unmasked per RFC 6455.
+// with pong automatically. ctx's deadline and cancellation interrupt the
+// read; see WSClient for what happens to the connection after an error.
 func (ws *WSClient) Read(ctx context.Context) (json.RawMessage, error) {
-	if dl, ok := ctx.Deadline(); ok {
-		ws.conn.SetReadDeadline(dl)
-		defer ws.conn.SetReadDeadline(time.Time{})
+	if ws.readErr != nil {
+		return nil, ws.readErr
 	}
 	var message []byte
+	err := withContext(ctx, ws.conn.SetReadDeadline, func() error {
+		var err error
+		message, err = ws.readMessage()
+		return err
+	})
+	if err != nil {
+		ws.readErr = err
+		return nil, err
+	}
+	return json.RawMessage(message), nil
+}
+
+func (ws *WSClient) readMessage() ([]byte, error) {
+	var message []byte
+	inMessage := false
 	for {
-		fin, opcode, payload, err := ws.readFrame()
+		fin, opcode, payload, err := ws.readFrame(int64(len(message)))
 		if err != nil {
 			return nil, err
 		}
 		switch opcode {
-		case 0x9: // ping -> pong
-			_ = ws.sendFrame(0xA, payload)
-		case 0x8: // close
+		case opPing:
+			if err := ws.writeControl(opPong, payload); err != nil && !errors.Is(err, errClosing) {
+				return nil, err
+			}
+		case opPong:
+			// unsolicited pong: ignore
+		case opClose:
+			var reply []byte
+			if len(payload) >= 2 {
+				reply = payload[:2] // echo the status code
+			}
+			_ = ws.writeControl(opClose, reply)
 			return nil, io.EOF
-		case 0xA: // pong, ignore
-		case 0x1, 0x2, 0x0: // text, binary, continuation
+		case opText, opBinary:
+			if inMessage {
+				return nil, errors.New("trading: websocket: new message started inside a fragmented message")
+			}
+			message, inMessage = payload, true
+			if fin {
+				return message, nil
+			}
+		case opContinuation:
+			if !inMessage {
+				return nil, errors.New("trading: websocket: continuation frame without a message")
+			}
 			message = append(message, payload...)
 			if fin {
-				return json.RawMessage(message), nil
+				return message, nil
 			}
 		default:
 			return nil, fmt.Errorf("trading: unexpected websocket opcode %d", opcode)
@@ -175,40 +317,59 @@ func (ws *WSClient) Read(ctx context.Context) (json.RawMessage, error) {
 	}
 }
 
-func (ws *WSClient) sendFrame(opcode byte, payload []byte) error {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
+// writeControl sends a control frame from the Read goroutine, bounded by a
+// fixed timeout so a stalled peer cannot block reading forever.
+func (ws *WSClient) writeControl(opcode byte, payload []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), controlWriteTimeout)
+	defer cancel()
+	return ws.writeFrame(ctx, opcode, payload)
+}
+
+func (ws *WSClient) writeFrame(ctx context.Context, opcode byte, payload []byte) error {
+	ws.wmu.Lock()
+	defer ws.wmu.Unlock()
+	return ws.writeFrameLocked(ctx, opcode, payload)
+}
+
+func (ws *WSClient) writeFrameLocked(ctx context.Context, opcode byte, payload []byte) error {
+	if ws.closeSent {
+		if opcode == opClose {
+			return nil
+		}
+		return errClosing
+	}
 	var maskKey [4]byte
 	if _, err := rand.Read(maskKey[:]); err != nil {
 		return err
 	}
-	var hdr []byte
-	hdr = append(hdr, 0x80|opcode) // FIN set, client frames are masked
 	l := len(payload)
+	frame := make([]byte, 0, 14+l)
+	frame = append(frame, 0x80|opcode) // FIN set; client frames are masked
 	switch {
 	case l < 126:
-		hdr = append(hdr, 0x80|byte(l))
+		frame = append(frame, 0x80|byte(l))
 	case l < 65536:
-		hdr = append(hdr, 0x80|126, byte(l>>8), byte(l))
+		frame = append(frame, 0x80|126, byte(l>>8), byte(l))
 	default:
-		hdr = append(hdr, 0x80|127)
-		var lenBytes [8]byte
-		binary.BigEndian.PutUint64(lenBytes[:], uint64(l))
-		hdr = append(hdr, lenBytes[:]...)
+		frame = append(frame, 0x80|127)
+		frame = binary.BigEndian.AppendUint64(frame, uint64(l))
 	}
-	hdr = append(hdr, maskKey[:]...)
-	masked := make([]byte, l)
+	frame = append(frame, maskKey[:]...)
 	for i, p := range payload {
-		masked[i] = p ^ maskKey[i%4]
+		frame = append(frame, p^maskKey[i%4])
 	}
-	if _, err := ws.conn.Write(hdr); err != nil {
+	if opcode == opClose {
+		ws.closeSent = true
+	}
+	return withContext(ctx, ws.conn.SetWriteDeadline, func() error {
+		_, err := ws.conn.Write(frame)
 		return err
-	}
-	_, err := ws.conn.Write(masked)
-	return err
+	})
 }
 
-func (ws *WSClient) readFrame() (fin bool, opcode byte, payload []byte, err error) {
+// readFrame reads one frame. already is the size of the message assembled so
+// far, used to enforce the message size limit before allocating.
+func (ws *WSClient) readFrame(already int64) (fin bool, opcode byte, payload []byte, err error) {
 	var head [2]byte
 	if _, err := io.ReadFull(ws.br, head[:]); err != nil {
 		return false, 0, nil, err
@@ -230,6 +391,13 @@ func (ws *WSClient) readFrame() (fin bool, opcode byte, payload []byte, err erro
 			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(b[:])
+	}
+	if opcode >= opClose {
+		if !fin || length > maxControlPayload {
+			return false, 0, nil, fmt.Errorf("trading: websocket: invalid control frame (opcode %d, %d bytes)", opcode, length)
+		}
+	} else if length > uint64(ws.maxMessage-already) {
+		return false, 0, nil, ErrMessageTooLarge
 	}
 	var maskKey [4]byte
 	if masked {

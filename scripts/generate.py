@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate Go types (and optionally methods) from an Exness OpenAPI YAML."""
+"""Generate Go types (and optionally methods) from an Exness OpenAPI YAML.
+
+Usage: generate.py <spec.yaml> <types.go> <package> [<methods.go> [<skip,...>]]
+Run gofmt -w on the output files afterwards.
+"""
 import yaml, re, json, sys, os
 
 SPECIAL = {"ID": "ID", "API": "API", "URL": "URL", "UID": "UID", "IB": "IB",
@@ -454,13 +458,14 @@ def main():
     imports = []
     if gen.uses_time: imports.append('"time"')
     if gen.uses_json: imports.append('"encoding/json"')
-    imp = ("\nimport (\n" + "\n".join("\t"+i for i in imports) + ")\n") if imports else ""
+    imp = ("\nimport (\n" + "\n".join("\t"+i for i in sorted(imports)) + "\n)\n") if imports else ""
     with open(out_types, "w") as f:
         f.write(header + imp + "\n" + types_text + "\n")
     if methods_path:
-        mimports = ['"context"', '"net/url"', '"strconv"', 'exness "github.com/doko89/exness-go"']
+        # stdlib group, blank line, then the module itself (goimports layout)
+        mimports = ['"context"', '"net/url"', '"strconv"', '', 'exness "github.com/doko89/exness-go"']
         mhead = (f"// Code generated from docs/openapi/{os.path.basename(yaml_path)} ({title} v{version}). DO NOT EDIT.\n\n"
-                 f"package {pkg}\n\nimport (\n" + "\n".join("\t"+i for i in mimports) + ")\n\n")
+                 f"package {pkg}\n\nimport (\n" + "\n".join(("\t"+i) if i else "" for i in mimports) + "\n)\n\n")
         with open(methods_path, "w") as f:
             f.write(mhead + methods_text)
 
